@@ -65,8 +65,11 @@ def naive(y, h, m=1):
     return np.resize(np.asarray(y)[-m:], h)
 
 
-def ets(y, h, m=1):
-    """Экспоненциальное сглаживание (Holt–Winters) на Box–Cox: затухающий тренд + сезонность при m > 1."""
+def ets(y, h, m=1, resid=False):
+    """Экспоненциальное сглаживание (Holt–Winters) на Box–Cox: затухающий тренд + сезонность при m > 1.
+
+    resid=True — дополнительно вернуть остатки на обучении (факт − прогноз на 1 шаг, в исходных единицах; нужны в ДЗ 3).
+    """
     from statsmodels.tsa.holtwinters import ExponentialSmoothing
     z, lam = to_bc(y)
     with warnings.catch_warnings():
@@ -75,7 +78,8 @@ def ets(y, h, m=1):
                                    seasonal="add" if m > 1 else None,
                                    seasonal_periods=m if m > 1 else None,
                                    initialization_method="estimated").fit()
-    return from_bc(fit.forecast(h), lam)
+    f = from_bc(fit.forecast(h), lam)
+    return (f, np.asarray(y, float) - from_bc(fit.fittedvalues, lam)) if resid else f
 
 
 def select_arima(y, m=1, max_pq=2):
@@ -100,14 +104,15 @@ def select_arima(y, m=1, max_pq=2):
     return best[1]
 
 
-def arima(y, h, order, seasonal_order):
-    """(S)ARIMA с фиксированным порядком на Box–Cox, линейный тренд."""
+def arima(y, h, order, seasonal_order, resid=False):
+    """(S)ARIMA с фиксированным порядком на Box–Cox, линейный тренд. resid=True — как в ets."""
     from statsmodels.tsa.statespace.sarimax import SARIMAX
     z, lam = to_bc(y)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         fit = SARIMAX(z, order=order, seasonal_order=seasonal_order, trend="ct").fit(disp=False)
-    return from_bc(fit.forecast(h), lam)
+    f = from_bc(fit.forecast(h), lam)
+    return (f, np.asarray(y, float) - from_bc(fit.fittedvalues, lam)) if resid else f
 
 
 def _features(z, t, lags, w, m):
