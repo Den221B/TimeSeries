@@ -24,8 +24,8 @@ def load_raw(data_dir=DATA_DIR):
     zpath = data_dir / "online_retail.zip"
     if not zpath.exists():
         urllib.request.urlretrieve(DATA_URL, zpath)
-    with zipfile.ZipFile(zpath) as z:
-        df = pd.read_excel(z.open("Online Retail.xlsx"), dtype={"InvoiceNo": str, "StockCode": str})
+    with zipfile.ZipFile(zpath) as archive, archive.open("Online Retail.xlsx") as workbook:
+        df = pd.read_excel(workbook, dtype={"InvoiceNo": str, "StockCode": str})
     df.to_pickle(cache)
     return df
 

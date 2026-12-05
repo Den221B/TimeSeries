@@ -34,12 +34,13 @@ def load_sales(end="2011-12-01"):
 def build_tree(sales, until=TEST_START, top=3):
     """Справочник товар → тип → нижний узел.
 
-    Тип — по ключевому слову в описании (у каждого товара ровно один тип; известен с появления товара).
+    Тип — по ключевому слову в первом доступном описании товара.
     Отдельный нижний узел получают топ-`top` товаров типа по штукам среди продававшихся каждую неделю —
     **только по данным до `until`** (начала теста), чтобы структура не зависела от будущего.
     Остальные товары, в том числе появившиеся позже, — «<тип>: прочие»: нижний уровень покрывает все продажи типа.
     """
-    desc = sales.groupby("StockCode").Description.agg(lambda d: d.mode().iat[0])
+    desc = (sales.dropna(subset=["Description"]).sort_values("InvoiceDate", kind="stable")
+            .drop_duplicates("StockCode").set_index("StockCode").Description)
     typ = pd.Series(None, index=desc.index, dtype=object)
     for name, kw in TYPES.items():
         hit = desc.str.contains(kw, regex=False)
@@ -136,12 +137,15 @@ def shrink_cov(E):
     поэтому внедиагональные элементы сжимаются к нулю с коэффициентом λ, подобранным по данным.
     """
     n = len(E)
-    W = E.T @ E / n
-    X = E / np.sqrt(np.diag(W))
+    centered = E - E.mean(axis=0)
+    W = centered.T @ centered / n
+    X = centered / np.sqrt(np.diag(W))
     R = X.T @ X / n
     v = ((X ** 2).T @ X ** 2 - (X.T @ X) ** 2 / n) / (n * (n - 1))
     np.fill_diagonal(v, 0)
-    lam = np.clip(v.sum() / ((R - np.eye(len(R))) ** 2).sum(), 0, 1)
+    np.fill_diagonal(R, 0)
+    strength = np.square(R).sum()
+    lam = np.clip(v.sum() / strength, 0, 1) if strength else 1.0
     return lam * np.diag(np.diag(W)) + (1 - lam) * W
 
 
@@ -163,8 +167,8 @@ def reconcile(yhat, S, method, resid=None, hist=None):
         return np.outer(yhat[:, 0], p) @ S.T
     W = {"OLS": lambda: np.eye(len(S)), "WLS": lambda: np.diag(S.sum(1)),
          "MinT": lambda: shrink_cov(resid)}[method]()
-    Wi = np.linalg.inv(W)
-    G = np.linalg.solve(S.T @ Wi @ S, S.T @ Wi)
+    weighted_S = np.linalg.solve(W, S)
+    G = np.linalg.solve(S.T @ weighted_S, weighted_S.T)
     return yhat @ (S @ G).T
 
 
@@ -177,10 +181,10 @@ def base_models(Y, origins, max_pq=2):
     ETS — Holt–Winters с затухающим трендом; ARIMA — порядок по AIC для каждого узла на обучении первого начала
     (как в ДЗ 2). Остатки нужны методу MinT.
     """
-    first = Y.iloc[:origins[0]].interpolate(limit_area="inside").bfill()
-    orders = {c: fc.select_arima(first[c].to_numpy(), 1, max_pq) for c in Y}
+    first = Y.iloc[:origins[0]].interpolate(limit_direction="both")
+    orders = {c: fc.select_arima(first[c].to_numpy(), 1, max_pq, check_convergence=True) for c in Y}
     models = {"ETS": lambda c, y, h: fc.ets(y, h, resid=True),
-              "ARIMA": lambda c, y, h: fc.arima(y, h, *orders[c], resid=True)}
+              "ARIMA": lambda c, y, h: fc.arima(y, h, *orders[c], resid=True, check_convergence=True)}
     return models, orders
 
 
@@ -193,11 +197,13 @@ def backtest(Y, S, origins, h, model):
     assert Sm[0].all() and np.allclose(Sm[-nb:], np.eye(nb)), "порядок узлов: «всего» первым, нижние — последними"
     rows = []
     for o in origins:
-        train = Y.iloc[:o].interpolate(limit_area="inside").bfill()
+        train = Y.iloc[:o].interpolate(limit_direction="both")
         base, resid = map(np.column_stack, zip(*(model(c, train[c].to_numpy(), h) for c in Y.columns)))
         scale = np.abs(np.diff(train.to_numpy(), axis=0)).mean(0)
         for method in METHODS:
             yhat = base if method == "Базовый" else reconcile(base, Sm, method, resid, train.to_numpy())
+            if not np.isfinite(yhat).all():
+                raise ValueError(f"{method}: нечисловой или бесконечный прогноз от {Y.index[o].date()}")
             rows.append(pd.DataFrame({
                 "method": method, "node": np.tile(Y.columns, h), "origin": Y.index[o],
                 "step": np.repeat(np.arange(1, h + 1), n), "date": np.repeat(Y.index[o:o + h], n),
@@ -205,12 +211,20 @@ def backtest(Y, S, origins, h, model):
     return pd.concat(rows, ignore_index=True)
 
 
-def coherence_gap(f, S):
-    """Средний разрыв |ŷ_узла − Σ ŷ нижних рядов узла| / ŷ_узла, % — по методам и агрегированным узлам."""
-    w = f.pivot_table(index=["method", "origin", "step"], columns="node", values="yhat", sort=False)
+def coherence_gap(f, S, *, max_absolute=False):
+    """Разрыв между прогнозом узла и суммой его нижних рядов.
+
+    По умолчанию — средний относительный разрыв в процентах. При max_absolute=True —
+    максимальный абсолютный разрыв в единицах ряда на всех отсечках и шагах.
+    """
+    w = f.pivot(index=["method", "origin", "step"], columns="node", values="yhat")
     agg = [n for n in S.index if S.loc[n].sum() > 1]
-    gap = (w[agg] - w[S.columns].to_numpy() @ S.loc[agg].T.to_numpy()).abs() / w[agg] * 100
-    return gap.groupby(level="method", sort=False).mean()
+    gap = (w[agg] - w[S.columns].to_numpy() @ S.loc[agg].T.to_numpy()).abs()
+    order = f.method.drop_duplicates()
+    if max_absolute:
+        return gap.groupby(level="method", sort=False).max().reindex(order)
+    denom = w[agg].abs().replace(0, np.nan)
+    return (gap / denom * 100).groupby(level="method", sort=False).mean().reindex(order)
 
 
 def level_metrics(f, S, horizons):
@@ -244,7 +258,8 @@ def wins(f, S, h, ref="Базовый"):
          .assign(g=lambda d: d.node.map(node_group(S)), ae=lambda d: (d.y - d.yhat).abs()))
     s = d.groupby(["g", "method", "origin"])[["ae", "y"]].sum()
     w = (s.ae / s.y).unstack("method")
-    return w.drop(columns=ref).lt(w[ref], axis=0).groupby(level="g").sum()[[m for m in METHODS if m != ref]]
+    diff = w.drop(columns=ref).sub(w[ref], axis=0)
+    return diff.lt(-1e-12).groupby(level="g").sum()[[m for m in METHODS if m != ref]]
 
 
 # ---------- графики ----------

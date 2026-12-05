@@ -82,35 +82,55 @@ def ets(y, h, m=1, resid=False):
     return (f, np.asarray(y, float) - from_bc(fit.fittedvalues, lam)) if resid else f
 
 
-def select_arima(y, m=1, max_pq=2):
+def _fit_arima(z, order, seasonal_order, check_convergence):
+    from statsmodels.tools.sm_exceptions import ConvergenceWarning
+    from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+    model = SARIMAX(z, order=order, seasonal_order=seasonal_order, trend="ct")
+    if not check_convergence:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return model.fit(disp=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        fit = model.fit(disp=False, maxiter=200)
+    if not fit.mle_retvals["converged"]:
+        fit = model.fit(disp=False, method="powell", maxiter=200)
+    return fit
+
+
+def select_arima(y, m=1, max_pq=2, *, check_convergence=False):
     """Подбор порядка (S)ARIMA по AIC на обучающей части.
 
-    d = 0 и линейный тренд в модели: по ДЗ 1 ряд тренд-стационарен (единичного корня нет).
+    При check_convergence=True сравниваются только сошедшиеся модели.
     """
-    from statsmodels.tsa.statespace.sarimax import SARIMAX
     z, _ = to_bc(y)
     seasonal = [(0, 0, 0, 0)] if m == 1 else [(P, 0, Q, m) for P in (0, 1) for Q in (0, 1)]
     best = (np.inf, None)
     for p, q in itertools.product(range(max_pq + 1), repeat=2):
         for so in seasonal:
+            order = (p, 0, q)
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    aic = SARIMAX(z, order=(p, 0, q), seasonal_order=so, trend="ct").fit(disp=False).aic
-            except Exception:
+                    fit = _fit_arima(z, order, so, check_convergence)
+            except (ValueError, np.linalg.LinAlgError, FloatingPointError):
                 continue
-            if aic < best[0]:
-                best = (aic, ((p, 0, q), so))
+            if check_convergence and not fit.mle_retvals["converged"]:
+                continue
+            if fit.aic < best[0]:
+                best = (fit.aic, (order, so))
+    if best[1] is None:
+        raise RuntimeError("Не удалось подобрать сошедшуюся модель ARIMA")
     return best[1]
 
 
-def arima(y, h, order, seasonal_order, resid=False):
+def arima(y, h, order, seasonal_order, resid=False, *, check_convergence=False):
     """(S)ARIMA с фиксированным порядком на Box–Cox, линейный тренд. resid=True — как в ets."""
-    from statsmodels.tsa.statespace.sarimax import SARIMAX
     z, lam = to_bc(y)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        fit = SARIMAX(z, order=order, seasonal_order=seasonal_order, trend="ct").fit(disp=False)
+    fit = _fit_arima(z, order, seasonal_order, check_convergence)
+    if check_convergence and not fit.mle_retvals["converged"]:
+        raise RuntimeError(f"ARIMA {order}{seasonal_order} не сошлась на {len(z)} точках")
     f = from_bc(fit.forecast(h), lam)
     return (f, np.asarray(y, float) - from_bc(fit.fittedvalues, lam)) if resid else f
 
@@ -127,7 +147,7 @@ def lgbm(y, h, m=1, lags=12, w=12, min_leaf=10):
     """LightGBM на лагах ряда (Box–Cox), рекурсивный прогноз: каждый прогноз становится лагом для следующего.
 
     t % m — день недели (обучение всегда начинается с одной даты, поэтому позиция согласована).
-    Ограничение: деревья не экстраполируют — прогноз остаётся в диапазоне обучающих значений, тренд не продлевается.
+    Деревья с постоянными прогнозами в листьях не продолжают линейный тренд за пределами обучения.
     """
     import lightgbm as lgb
     z, lam = to_bc(y)
@@ -136,12 +156,12 @@ def lgbm(y, h, m=1, lags=12, w=12, min_leaf=10):
     target = z[start:]
     params = {"objective": "regression", "learning_rate": 0.03, "num_leaves": 8,
               "min_data_in_leaf": min_leaf, "min_data_in_bin": 1, "bagging_fraction": 0.8,
-              "bagging_freq": 1, "seed": 0, "verbose": -1}
+              "bagging_freq": 1, "seed": 0, "verbose": -1, "num_threads": 1}
     model = lgb.train(params, lgb.Dataset(np.array(X), np.array(target)), num_boost_round=300)
     hist = list(z)
     for _ in range(h):
         row = _features(np.array(hist), len(hist), lags, w, m)
-        hist.append(model.predict(np.array([row]))[0])
+        hist.append(model.predict(np.array([row]), num_threads=1)[0])
     return from_bc(hist[-h:], lam)
 
 
@@ -150,7 +170,7 @@ def lgbm(y, h, m=1, lags=12, w=12, min_leaf=10):
 CONFIG = {
     # m — сезонный период (ДЗ 1: недельная сезонность только у дневного ряда, 6 рабочих дней)
     # n_origins/step — сколько начал прогноза и через сколько шагов; lags/w/min_leaf — для LightGBM
-    "день":   dict(m=6, horizons=[1, 7, 31, 61], n_origins=8, step=6, lags=12, w=12, min_leaf=10, max_pq=2),
+    "день":   dict(m=6, horizons=[1, 7, 31, 61], n_origins=42, step=1, lags=12, w=12, min_leaf=10, max_pq=2),
     "неделя": dict(m=1, horizons=[1, 4, 8], n_origins=8, step=1, lags=4, w=4, min_leaf=5, max_pq=2),
     "месяц":  dict(m=1, horizons=[1, 2], n_origins=2, step=1, lags=2, w=3, min_leaf=2, max_pq=1),
 }
@@ -171,11 +191,12 @@ def make_models(s, cfg, origins):
     Имена одинаковые на всех частотах; при m > 1 «Наивный» — сезонный, «ARIMA» — SARIMA, ETS — с сезонностью.
     """
     m = cfg["m"]
-    order = select_arima(s.iloc[:origins[0]].interpolate(limit_area="inside").bfill().values, m, cfg["max_pq"])
+    first_train = s.iloc[:origins[0]].interpolate(limit_direction="both").values
+    order = select_arima(first_train, m, cfg["max_pq"], check_convergence=True)
     models = {
         "Наивный": lambda y, h: naive(y, h, m),
         "ETS": lambda y, h: ets(y, h, m),
-        "ARIMA": lambda y, h: arima(y, h, *order),
+        "ARIMA": lambda y, h: arima(y, h, *order, check_convergence=True),
         "LightGBM": lambda y, h: lgbm(y, h, m, cfg["lags"], cfg["w"], cfg["min_leaf"]),
     }
     return models, order
@@ -194,17 +215,19 @@ def run_experiment(s, cfg):
 def backtest(s, models, origins, max_h, m=1):
     """Прогноз со скользящим началом (expanding window).
 
-    Для каждого начала o: обучение на s[:o] (только прошлое, пропуски интерполированы внутри),
+    Для каждого начала o: обучение на s[:o] (линейная интерполяция внутри, ближайшее значение на краях),
     прогноз на min(max_h, len - o) шагов вперёд. Возвращает длинную таблицу прогнозов.
     scale — знаменатель MASE: средняя ошибка сезонного наивного прогноза на обучающей части.
     """
     rows = []
     for o in origins:
-        train = s.iloc[:o].interpolate(limit_area="inside").bfill().values
+        train = s.iloc[:o].interpolate(limit_direction="both").values
         h = min(max_h, len(s) - o)
         scale = np.mean(np.abs(train[m:] - train[:-m]))
         for name, f in models.items():
             pred = f(train, h)
+            if np.shape(pred) != (h,) or not np.isfinite(pred).all():
+                raise ValueError(f"{name}: нужен конечный прогноз на {h} шагов от {s.index[o].date()}")
             rows.append(pd.DataFrame({"model": name, "origin": s.index[o], "step": np.arange(1, h + 1),
                                       "date": s.index[o:o + h], "y": s.values[o:o + h], "yhat": pred,
                                       "scale": scale}))
@@ -213,17 +236,19 @@ def backtest(s, models, origins, max_h, m=1):
 
 # ---------- метрики ----------
 
-def metrics(fc, horizons):
+def metrics(fc, horizons, *, exact_step=False):
     """Метрики для горизонта h — по всем шагам 1..h всех начал, где доступны все h шагов.
 
-    MAE, RMSE — в единицах ряда; WAPE = Σ|e| / Σ|y| — доля ошибки от объёма продаж;
-    MASE — ошибка относительно сезонного наивного прогноза на обучении (< 1 — лучше наивного).
+    При exact_step=True оценивается только шаг h.
+    MAE, RMSE — в единицах ряда; WAPE = Σ|e| / Σ|y| для неотрицательных продаж;
+    MASE — средняя абсолютная ошибка, масштабированная на обучении каждого начала.
     Наблюдения без факта (праздники) не учитываются.
     """
     out = []
     full = fc.groupby(["model", "origin"]).step.transform("max")
     for h in horizons:
-        d = fc[(fc.step <= h) & (full >= h)].dropna(subset=["y"])
+        steps = fc.step == h if exact_step else fc.step <= h
+        d = fc[steps & (full >= h)].dropna(subset=["y"])
         e = d.y - d.yhat
         g = d.assign(ae=e.abs(), se=e ** 2, sae=e.abs() / d.scale).groupby("model")
         t = pd.DataFrame({"MAE": g.ae.mean(), "RMSE": np.sqrt(g.se.mean()),
