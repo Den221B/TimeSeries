@@ -6,3 +6,6 @@ matplotlib
 openpyxl
 jupyter
 lightgbm
+torch>=2.0
+pyyaml
+neuralforecast==3.4.1  # ДЗ 5 опирается на поведение decompose() этой версии

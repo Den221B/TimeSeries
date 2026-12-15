@@ -2,3 +2,7 @@ data/
 *.docx
 __pycache__/
 .ipynb_checkpoints/
+notes/
+.scratch/
+.jupyter/
+.mplcache/
