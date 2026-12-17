@@ -84,9 +84,9 @@ def components(nf, hist, L):
     pred = nf.predict(df=hist)
     dataset, uids, _, _ = TimeSeriesDataset.from_df(hist)
     uids = pd.Index(uids)
-    parts = model.decompose(dataset=dataset)                       # (N, 3, H)
+    parts = model.decompose(dataset=dataset).astype(np.float64)    # (N, 3, H); сеть считает во float32
     N, _, H = parts.shape
-    raw = pred.pivot(index="unique_id", columns="ds", values="N-BEATS").reindex(uids).to_numpy()
+    raw = pred.pivot(index="unique_id", columns="ds", values="N-BEATS").reindex(uids).to_numpy(dtype=np.float64)
     mu = window_shift(hist, L).reindex(uids).to_numpy()
     assert raw.shape == (N, H) and np.isfinite(raw).all() and np.isfinite(mu).all(), "порядок рядов разъехался"
     comp = parts.copy()
@@ -115,7 +115,7 @@ def rolling_forecast(nf, Y, is_open, items, origins, L, H, mask_closed=False):
         c["y_T"] = c.item.map(hist.groupby("unique_id").y.last())
         out.append(c)
     fc = pd.concat(out, ignore_index=True)
-    fc["p50"] = fc["прогноз_сети"].clip(lower=0)                   # спрос не бывает отрицательным
+    fc["p50"] = fc["прогноз_сети"].clip(lower=0).where(fc.is_open, 0.0)  # спрос ≥ 0; закрытый день → 0, как в ДЗ 4
     return fc.assign(model="N-BEATS")
 
 
@@ -128,11 +128,13 @@ def perturb_last(hist, delta):
 
 
 def point_metrics(fc, scale, by=("model",)):
-    """MAE точечного прогноза (p50) и sMAE = |ошибка| / масштаб товара (как в sQL ДЗ 4); только открытые дни."""
+    """MAE точечного прогноза (p50), sMAE = |ошибка| / масштаб товара (как в sQL ДЗ 4), объём = Σ прогноз / Σ факт; открытые дни."""
     d = fc[fc.is_open]
     ae = (d.y - d.p50).abs()
     g = d.assign(ae=ae, sae=ae / d.item.map(scale)).groupby(list(by), sort=False)
-    return g.agg(MAE=("ae", "mean"), sMAE=("sae", "mean"), товаров=("item", "nunique"), точек=("y", "size"))
+    m = g.agg(MAE=("ae", "mean"), sMAE=("sae", "mean"), товаров=("item", "nunique"), точек=("y", "size"),
+              sp=("p50", "sum"), sy=("y", "sum"))
+    return m.assign(объём=m.sp / m.sy).drop(columns=["sp", "sy"])
 
 
 def plot_cases(Y, is_open, fc, base, cases, history=42):

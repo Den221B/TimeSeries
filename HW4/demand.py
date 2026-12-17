@@ -88,8 +88,9 @@ def period_scale(Y, is_open, cutoff, days=56, floor=1.0):
     return X.mean().clip(lower=floor).rename("масштаб")
 
 
-def make_origins(start, n, step):
-    return [start + i * step * DAY for i in range(n)]
+def make_origins(start, end, horizon, step):
+    """Начала прогноза раз в step дней от start, пока весь горизонт помещается в период до end включительно."""
+    return list(pd.date_range(start, end - (horizon - 1) * DAY, freq=step * DAY))
 
 
 def covariates(index, is_open):
